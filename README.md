@@ -51,7 +51,7 @@ Album Mix can also be the provider for LMS's built-in **Don't Stop The Music**, 
 
 - Lyrion Music Server 8.0+
 - A free [Last.fm API key](https://www.last.fm/api/account/create)
-- At least one music source: your local library, or an online service plugin (TIDAL, or Spotty for Spotify)
+- At least one music source: your local library, or an online service plugin (TIDAL, Spotty or SpotOn for Spotify)
 
 ## Installation
 
@@ -134,11 +134,16 @@ Switch back to the normal URL (`.../main/repo.xml`, see **Installation**) to ret
 - Works with the default LMS web interface and Material Skin
 - Each player runs its own mix (synced players share one mix)
 - The seed album can be from your library or an online service
-- Online services: TIDAL is tested. Spotify (via Spotty) is supported but untested. Qobuz and Deezer are not supported yet
+- Online services: TIDAL is tested. Spotify (via Spotty or SpotOn) is supported but untested. Qobuz and Deezer are not supported yet
 
 ## Changelog
 
-### 2.0.1 (test build towards 2.1)
+### 2.1.1
+- Fixed SpotOn search errors being silently swallowed — failures are now logged at warn level so the actual error is visible
+- Online service detection is now logged at info level, showing which services (TIDAL, Spotty, SpotOn) were found
+
+### 2.1
+- Added SpotOn as an online album search source — users with the SpotOn plugin (alternative Spotify plugin) can now discover albums online without needing Spotty installed
 - New **Why This Album?** entry in a track's context menu, for albums Album Mix queued on that player: the similar track or artist it came from, the Last.fm similarity and where it was found. Works in every interface (web, Material, apps, players); the last 100 albums per player are remembered until LMS restarts
 - Translated into all LMS languages
 
