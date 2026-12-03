@@ -2877,8 +2877,11 @@ sub _searchSpotOn {
 			}
 
 			if ( $match ) {
-				$log->info("Album Mix: Found on SpotOn: $match->{name}");
-				_sendAlbum($client, $cmd, $match->{uri}, $opts);
+				# SpotOn returns spotify: URIs but its protocol handler uses spoton://
+				my $uri = $match->{uri};
+				$uri =~ s/^spotify:/spoton:\/\//;
+				$log->info("Album Mix: Found on SpotOn: $match->{name} ($uri)");
+				_sendAlbum($client, $cmd, $uri, $opts);
 				$callback->(1, undef, $match->{name});
 				return;
 			}
