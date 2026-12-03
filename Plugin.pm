@@ -2684,6 +2684,8 @@ sub _getAvailableServices {
 	# push @services, 'deezer'
 	#	if Slim::Utils::PluginManager->isEnabled('Plugins::Deezer::Plugin');
 
+	$log->info("Album Mix: Available online services: " . ( @services ? join(', ', @services) : 'none' ));
+
 	return @services;
 }
 
@@ -2808,7 +2810,7 @@ sub _searchSpotty {
 	};
 
 	if ( $@ ) {
-		$log->debug("Album Mix: Spotty search error: $@");
+		$log->warn("Album Mix: Spotty search error: $@");
 		$callback->(0);
 	}
 }
@@ -2875,8 +2877,11 @@ sub _searchSpotOn {
 			}
 
 			if ( $match ) {
-				$log->info("Album Mix: Found on SpotOn: $match->{name}");
-				_sendAlbum($client, $cmd, $match->{uri}, $opts);
+				# SpotOn returns spotify: URIs but its protocol handler uses spoton://
+				my $uri = $match->{uri};
+				$uri =~ s/^spotify:/spoton:\/\//;
+				$log->info("Album Mix: Found on SpotOn: $match->{name} ($uri)");
+				_sendAlbum($client, $cmd, $uri, $opts);
 				$callback->(1, undef, $match->{name});
 				return;
 			}
@@ -2887,7 +2892,7 @@ sub _searchSpotOn {
 	};
 
 	if ( $@ ) {
-		$log->debug("Album Mix: SpotOn search error: $@");
+		$log->warn("Album Mix: SpotOn search error: $@");
 		$callback->(0);
 	}
 }

@@ -138,6 +138,13 @@ Switch back to the normal URL (`.../main/repo.xml`, see **Installation**) to ret
 
 ## Changelog
 
+### 2.1.2
+- Fixed SpotOn albums not loading into the queue — SpotOn's search API returns `spotify:` URIs but its protocol handler uses `spoton://`, so albums found via SpotOn were silently ignored by LMS. The URI is now converted before queueing
+
+### 2.1.1
+- Fixed SpotOn search errors being silently swallowed — failures are now logged at warn level so the actual error is visible
+- Online service detection is now logged at info level, showing which services (TIDAL, Spotty, SpotOn) were found
+
 ### 2.1
 - Added SpotOn as an online album search source — users with the SpotOn plugin (alternative Spotify plugin) can now discover albums online without needing Spotty installed
 - New **Why This Album?** entry in a track's context menu, for albums Album Mix queued on that player: the similar track or artist it came from, the Last.fm similarity and where it was found. Works in every interface (web, Material, apps, players); the last 100 albums per player are remembered until LMS restarts
