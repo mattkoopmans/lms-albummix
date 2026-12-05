@@ -53,7 +53,7 @@ Album Mix can also be the provider for LMS's built-in **Don't Stop The Music**, 
 - A similarity provider (chosen under **Settings → Advanced → Album Mix**):
   - **ListenBrainz (free)** — works out of the box without an account; an optional free [ListenBrainz User Token](https://listenbrainz.org/settings/) gives faster track matching and higher rate limits
   - **Last.fm** — requires a [Last.fm API key](https://www.last.fm/api/account/create) and a **Last.fm Pro** subscription
-- At least one music source: your local library, or an online service plugin (TIDAL, Spotty or SpotOn for Spotify)
+- At least one music source: your local library, or an online service plugin (TIDAL; Spotty and SpotOn for Spotify are still experimental)
 
 ## Installation
 
@@ -138,12 +138,13 @@ Switch back to the normal URL (`.../main/repo.xml`, see **Installation**) to ret
 - Works with the default LMS web interface and Material Skin
 - Each player runs its own mix (synced players share one mix)
 - The seed album can be from your library or an online service
-- Online services: TIDAL is tested. Spotify (via Spotty or SpotOn) is supported but untested. Qobuz and Deezer are not supported yet
+- Online services: TIDAL is tested. Spotify support (via Spotty or SpotOn) is still experimental. Qobuz and Deezer are not supported yet
 
 ## Changelog
 
 ### 2.2.1
 - Added **Settings** (`<optionsURL>`) and **More Info** (`<homepageURL>` to README) links to the plugin card in LMS **Manage Plugins**
+- Note: Spotify support via **SpotOn** and **Spotty** is still experimental
 
 ### 2.2
 - Added a server-wide **Similarity Provider** toggle (**Settings → Advanced → Album Mix**) to choose between **ListenBrainz (free)** and **Last.fm (requires Last.fm Pro)**. Only the selected provider is used, regardless of whether credentials exist for the other
