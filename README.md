@@ -1,6 +1,6 @@
 # Album Mix
 
-A [Lyrion Music Server](https://lyrion.org/) plugin that creates continuous, discovery-driven playlists from any seed album. Pick an album and Album Mix plays it, then keeps queuing similar albums using Last.fm track similarity. Albums can come from your local library or from an online service (TIDAL, Spotify).
+A [Lyrion Music Server](https://lyrion.org/) plugin that creates continuous, discovery-driven playlists from any seed album. Pick an album and Album Mix plays it, then keeps queuing similar albums using **ListenBrainz** (free) or **Last.fm** (requires Last.fm Pro) track similarity. Albums can come from your local library or from an online service (TIDAL, Spotify).
 
 ## How it works
 
@@ -10,9 +10,9 @@ A [Lyrion Music Server](https://lyrion.org/) plugin that creates continuous, dis
    - an artist — **Create Album Mix from This Artist** (artists in your library; online services' own artist pages may not offer it)
    - the song playing now — **Continue as Album Mix** (keeps your queue; when it is about to run out, similar albums are added, following on from the last album in it). Not offered for radio streams, which never end
 2. What you started from plays first — the album, the track, or one of the artist's albums. Untick **Play the Starting Album or Track** to skip it and start straight away with the first similar album.
-3. About halfway through the last album in the queue (or, at the latest, when only **Queue Lookahead** tracks are left), the plugin picks a track from it and asks Last.fm for similar tracks, so the next album is queued well before the music runs out
+3. About halfway through the last album in the queue (or, at the latest, when only **Queue Lookahead** tracks are left), the plugin picks a track from it and asks the selected similarity provider (**ListenBrainz** or **Last.fm**) for similar tracks, so the next album is queued well before the music runs out
 4. It works out which album each similar track belongs to and queues the first one that passes the checks below
-5. To see why an album was queued, open the context menu (**More** / **⋮**) of any of its tracks and choose **Why This Album?**: it shows the similar track or artist that led to it, the Last.fm similarity, and where it was found (library, TIDAL or Spotify). Players with a screen also show a short message when an album is queued (e.g. *Queued Tusk — Fleetwood Mac, like "Dreams"*), and the server log has the full reason at Info level
+5. To see why an album was queued, open the context menu (**More** / **⋮**) of any of its tracks and choose **Why This Album?**: it shows the similar track or artist that led to it, the similarity score from the active provider, and where it was found (library, TIDAL or Spotify). Players with a screen also show a short message when an album is queued (e.g. *Queued Tusk — Fleetwood Mac, like "Dreams"*), and the server log has the full reason at Info level
 6. The process repeats — each queued album seeds the next
 
 ## How the next album is chosen
@@ -50,7 +50,9 @@ Album Mix can also be the provider for LMS's built-in **Don't Stop The Music**, 
 ## Requirements
 
 - Lyrion Music Server 8.0+
-- A free [Last.fm API key](https://www.last.fm/api/account/create)
+- A similarity provider (chosen under **Settings → Advanced → Album Mix**):
+  - **ListenBrainz (free)** — works out of the box without an account; an optional free [ListenBrainz User Token](https://listenbrainz.org/settings/) gives faster track matching and higher rate limits
+  - **Last.fm** — requires a [Last.fm API key](https://www.last.fm/api/account/create) and a **Last.fm Pro** subscription
 - At least one music source: your local library, or an online service plugin (TIDAL, Spotty or SpotOn for Spotify)
 
 ## Installation
@@ -95,7 +97,9 @@ Settings are on two pages:
 
 | Setting | Default | Per player | Description |
 |---|---|---|---|
-| Last.fm API Key | *(empty)* | — | Required. Get one free at [last.fm/api](https://www.last.fm/api/account/create) |
+| Similarity Provider | ListenBrainz *(or Last.fm if an API key is already saved)* | — | Server-wide toggle between **ListenBrainz (free)** and **Last.fm (requires Last.fm Pro)**. Only the selected provider is used, even if credentials are saved for both |
+| ListenBrainz User Token (optional) | *(empty)* | — | Optional free token from [listenbrainz.org/settings](https://listenbrainz.org/settings/) for faster track matching and higher rate limits. Leave blank to use ListenBrainz keyless via MusicBrainz search |
+| Last.fm API Key | *(empty)* | — | Only required when **Last.fm** is selected. Note: Last.fm now requires a **Last.fm Pro** subscription for API access. Get a key at [last.fm/api](https://www.last.fm/api/account/create) |
 | Play the Starting Album or Track | On | yes | Play what the mix starts from (album, track, or one of the artist's albums) before the similar albums. Off: start straight away with the first similar album, chosen from a track of the starting album (or the track itself, or the artist's similar artists) |
 | Source | Library first | yes | Where albums come from: **Library only**, **Library first, then online**, **Online first, then library**, or **Online only** (only albums you don't own — discovery). The album you start from can always come from anywhere, even with Library only |
 | Skip Compilations | On | yes | Don't queue greatest hits, best-of, collections, anthologies, soundtracks, tributes and similar |
@@ -137,6 +141,13 @@ Switch back to the normal URL (`.../main/repo.xml`, see **Installation**) to ret
 - Online services: TIDAL is tested. Spotify (via Spotty or SpotOn) is supported but untested. Qobuz and Deezer are not supported yet
 
 ## Changelog
+
+### 2.2
+- Added a server-wide **Similarity Provider** toggle (**Settings → Advanced → Album Mix**) to choose between **ListenBrainz (free)** and **Last.fm (requires Last.fm Pro)**. Only the selected provider is used, regardless of whether credentials exist for the other
+- Added full **ListenBrainz** support (similar recordings, similar artists, top release groups, MusicBrainz album tracklists, local MusicBrainz ID reuse, rate-limited MusicBrainz search fallback, and persistent disk caching in `albummix-listenbrainz.json`)
+- Added an optional **ListenBrainz User Token** setting for faster canonical track lookup and higher rate limits; works without an account when left blank
+- Preserves existing Last.fm API keys on upgrade (defaulting existing Last.fm setups to Last.fm while noting the Last.fm Pro requirement in the UI; fresh installs default to ListenBrainz)
+- Updated **Why This Album?** and logs to display the active provider's similarity score
 
 ### 2.1.2
 - Fixed SpotOn albums not loading into the queue — SpotOn's search API returns `spotify:` URIs but its protocol handler uses `spoton://`, so albums found via SpotOn were silently ignored by LMS. The URI is now converted before queueing

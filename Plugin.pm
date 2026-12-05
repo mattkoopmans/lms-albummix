@@ -15,6 +15,8 @@ use File::Spec;
 use JSON::XS qw(decode_json);
 use URI::Escape qw(uri_escape_utf8);
 
+use Plugins::AlbumMix::ListenBrainz;
+
 use constant LASTFM_API_BASE      => 'https://ws.audioscrobbler.com/2.0/';
 use constant DEFAULT_MAX_HISTORY      => 50;
 use constant DEFAULT_LOOKAHEAD        => 2;
@@ -86,6 +88,9 @@ my %PLAYER_PREFS = (
 # Where to look for albums (the Source setting)
 my %SOURCES = map { $_ => 1 } qw(library_only library_first online_first online_only);
 
+# Similarity providers (server-wide toggle)
+my %PROVIDERS = map { $_ => 1 } qw(lastfm listenbrainz);
+
 my $log = Slim::Utils::Log->addLogCategory({
 	'category'     => 'plugin.albummix',
 	'defaultLevel' => 'WARN',
@@ -93,6 +98,16 @@ my $log = Slim::Utils::Log->addLogCategory({
 });
 
 my $prefs = preferences('plugin.albummix');
+
+sub _provider {
+	my $p = $prefs->get('provider') // '';
+	return $PROVIDERS{$p} ? $p : 'listenbrainz';
+}
+
+sub _providerReady {
+	return 1 if _provider() eq 'listenbrainz';
+	return $prefs->get('lastfm_api_key') ? 1 : 0;
+}
 
 # Per-player state, keyed by client id
 my %playerState;
@@ -109,8 +124,9 @@ sub initPlugin {
 	$class->SUPER::initPlugin(@_);
 
 	$prefs->init({
-		lastfm_api_key    => '',
-		max_history       => DEFAULT_MAX_HISTORY,
+		lastfm_api_key     => '',
+		listenbrainz_token => '',
+		max_history        => DEFAULT_MAX_HISTORY,
 		prefer_local      => 1,
 		discover_new      => 0,
 		lookahead         => DEFAULT_LOOKAHEAD,
@@ -125,6 +141,14 @@ sub initPlugin {
 		history_scope     => 'shared',   # 'shared' = one saved history for all players, 'player' = one per player
 		include_seed      => 1,          # play the album/track/artist the mix starts from (0: start with the first similar album)
 	});
+
+	# Provider toggle (2.2): preserve existing Last.fm setups that already
+	# have an API key configured; fresh installs default to ListenBrainz.
+	if ( !$PROVIDERS{ $prefs->get('provider') // '' } ) {
+		my $default = $prefs->get('lastfm_api_key') ? 'lastfm' : 'listenbrainz';
+		$prefs->set('provider', $default);
+		$log->info("Album Mix: Similarity provider set to '$default'");
+	}
 
 	# Source replaces Prefer Local Library + Discovery Mode (1.9.0). On the
 	# first start after upgrading, it is set from those two settings, which
@@ -204,10 +228,12 @@ sub initPlugin {
 		[1, 0, 0, \&cliStop],
 	);
 
-	# Last.fm answers saved before the last restart
+	# Provider caches saved before the last restart
+	Plugins::AlbumMix::ListenBrainz->init($log, $prefs);
 	_loadLastfmCache();
+	Plugins::AlbumMix::ListenBrainz->loadCache();
 
-	$log->info("Album Mix plugin initialised");
+	$log->info("Album Mix plugin initialised (provider: " . _provider() . ")");
 	return $class;
 }
 
@@ -230,6 +256,8 @@ sub shutdownPlugin {
 	Slim::Control::Request::unsubscribe(\&onPlaylistReplaced);
 	_saveLastfmCache() if _lastfmCacheDirty();
 	_lastfmReset();
+	Plugins::AlbumMix::ListenBrainz->saveCache() if Plugins::AlbumMix::ListenBrainz->cacheDirty();
+	Plugins::AlbumMix::ListenBrainz->reset();
 	%playerState = ();
 }
 
@@ -244,7 +272,7 @@ sub albumInfoHandler {
 
 	return unless $client;
 
-	my ( $albumName, $artistName, $albumId );
+	my ( $albumName, $artistName, $albumId, $artistMbid );
 
 	if ( $album && blessed($album) ) {
 		$albumName = $album->title || $album->name;
@@ -254,13 +282,19 @@ sub albumInfoHandler {
 		if ( $album->can('artistsForRoles') ) {
 			my @artists = $album->artistsForRoles('ALBUMARTIST');
 			@artists = $album->artistsForRoles('ARTIST') unless @artists;
-			$artistName = $artists[0]->name if @artists;
+			if ( @artists ) {
+				$artistName = $artists[0]->name;
+				$artistMbid = $artists[0]->musicbrainz_id if $artists[0]->can('musicbrainz_id');
+			}
 		}
 
 		# Fallback: try the contributor relation directly
 		if ( !$artistName && $album->can('contributor') ) {
 			my $contrib = $album->contributor;
-			$artistName = $contrib->name if $contrib && blessed($contrib);
+			if ( $contrib && blessed($contrib) ) {
+				$artistName = $contrib->name;
+				$artistMbid ||= $contrib->musicbrainz_id if $contrib->can('musicbrainz_id');
+			}
 		}
 	}
 
@@ -272,12 +306,15 @@ sub albumInfoHandler {
 
 	return unless $albumName && $artistName;
 
-	return _menuItems($client, _menuItem($client, 'PLUGIN_ALBUM_MIX_CREATE', 'start', {
+	my %menuParams = (
 		mode        => 'album',
 		album_name  => $albumName,
 		artist_name => $artistName,
 		album_id    => $albumId || 0,
-	}));
+	);
+	$menuParams{artist_mbid} = $artistMbid if Plugins::AlbumMix::ListenBrainz->isValidMbid($artistMbid);
+
+	return _menuItems($client, _menuItem($client, 'PLUGIN_ALBUM_MIX_CREATE', 'start', \%menuParams));
 }
 
 # Track context menu (also what Now Playing shows for the current song):
@@ -293,10 +330,12 @@ sub trackInfoHandler {
 
 	if ( $track && blessed($track) ) {
 		my $info = _trackDetails($client, $track);
-		$params{track_title} = $info->{title};
-		$params{artist_name} = $info->{artist};
-		$params{album_name}  = $info->{album};
-		$params{track_id}    = $track->id if $track->can('id') && $track->can('remote') && !$track->remote && $track->id;
+		$params{track_title}    = $info->{title};
+		$params{artist_name}    = $info->{artist};
+		$params{album_name}     = $info->{album};
+		$params{recording_mbid} = $info->{mbid}       if $info->{mbid};
+		$params{artist_mbid}    = $info->{artistMbid} if $info->{artistMbid};
+		$params{track_id}       = $track->id if $track->can('id') && $track->can('remote') && !$track->remote && $track->id;
 		$url ||= $track->url if $track->can('url');
 	}
 
@@ -343,9 +382,10 @@ sub artistInfoHandler {
 
 	return unless $client;
 
-	my $artistName;
+	my ( $artistName, $artistMbid );
 	if ( $artist && blessed($artist) ) {
 		$artistName = $artist->can('name') ? $artist->name : undef;
+		$artistMbid = $artist->can('musicbrainz_id') ? $artist->musicbrainz_id : undef;
 	} elsif ( defined $artist && !ref $artist ) {
 		$artistName = $artist;
 	}
@@ -353,10 +393,13 @@ sub artistInfoHandler {
 
 	return unless $artistName;
 
-	return _menuItems($client, _menuItem($client, 'PLUGIN_ALBUM_MIX_CREATE_ARTIST', 'start', {
+	my %menuParams = (
 		mode        => 'artist',
 		artist_name => $artistName,
-	}));
+	);
+	$menuParams{artist_mbid} = $artistMbid if Plugins::AlbumMix::ListenBrainz->isValidMbid($artistMbid);
+
+	return _menuItems($client, _menuItem($client, 'PLUGIN_ALBUM_MIX_CREATE_ARTIST', 'start', \%menuParams));
 }
 
 # One context menu entry that runs an "albummix ..." command
@@ -422,13 +465,15 @@ sub cliStart {
 	return unless $client;
 
 	_startMix($client, {
-		mode       => $request->getParam('mode') || 'album',
-		album      => $request->getParam('album_name'),
-		artist     => $request->getParam('artist_name'),
-		albumId    => $request->getParam('album_id') || 0,
-		trackTitle => $request->getParam('track_title'),
-		trackId    => $request->getParam('track_id') || 0,
-		trackUrl   => $request->getParam('track_url'),
+		mode          => $request->getParam('mode') || 'album',
+		album         => $request->getParam('album_name'),
+		artist        => $request->getParam('artist_name'),
+		albumId       => $request->getParam('album_id') || 0,
+		trackTitle    => $request->getParam('track_title'),
+		trackId       => $request->getParam('track_id') || 0,
+		trackUrl      => $request->getParam('track_url'),
+		recordingMbid => $request->getParam('recording_mbid'),
+		artistMbid    => $request->getParam('artist_mbid'),
 	});
 
 	$request->setStatusDone;
@@ -472,20 +517,22 @@ sub _startMix {
 	my $mode     = $seed->{mode} || 'album';
 
 	my $state = _newState($client, $seed->{artist}, $seed->{album});
+	$state->{seedArtistMbid} = $seed->{artistMbid}
+		if Plugins::AlbumMix::ListenBrainz->isValidMbid($seed->{artistMbid});
 
 	return _continueMix($client, $state) if $mode eq 'continue';
 
 	my $include = _pref($client, 'include_seed') ? 1 : 0;
 
-	# Leaving out the seed needs Last.fm to find what to play instead
-	if ( !$include && !$prefs->get('lastfm_api_key') ) {
+	# Leaving out the seed needs a configured similarity provider to find what to play instead
+	if ( !$include && !_providerReady() ) {
 		$log->warn("Album Mix: No Last.fm API key, so the seed is played after all");
 		$include = 1;
 	}
 
 	$log->info("Starting Album Mix from $mode: "
 		. join(' / ', grep { $_ } $seed->{trackTitle}, $seed->{album}, $seed->{artist})
-		. ($include ? '' : ' (seed not played)'));
+		. ($include ? '' : ' (seed not played)') . ' [' . _provider() . ']');
 
 	_addArtistToHistory($clientId, $seed->{artist}) if $seed->{artist};
 
@@ -498,13 +545,18 @@ sub _startMix {
 
 	if ( $mode eq 'artist' ) {
 		return $include
-			? _startFromArtistAlbum($client, $state, $seed->{artist})
-			: _startWithoutSeed($client, $state, { artistOnly => $seed->{artist} });
+			? _startFromArtistAlbum($client, $state, $seed->{artist}, $seed->{artistMbid})
+			: _startWithoutSeed($client, $state, { artistOnly => $seed->{artist}, artistMbid => $seed->{artistMbid} });
 	}
 
 	if ( $mode eq 'track' ) {
-		return _startWithoutSeed($client, $state, { title => $seed->{trackTitle}, artist => $seed->{artist} })
-			unless $include;
+		return _startWithoutSeed($client, $state, {
+			title         => $seed->{trackTitle},
+			artist        => $seed->{artist},
+			album         => $seed->{album},
+			recordingMbid => $seed->{recordingMbid},
+			artistMbid    => $seed->{artistMbid},
+		}) unless $include;
 
 		if ( $seed->{trackId} ) {
 			$client->execute(['playlistcontrol', 'cmd:load', "track_id:$seed->{trackId}"]);
@@ -524,11 +576,11 @@ sub _startMix {
 	# Album
 	unless ( $include ) {
 		return _albumSeedTrack($client, $state, $seed, sub {
-			my $title = shift;
+			my ( $title, $recordingMbid ) = @_;
 			return unless _isCurrent($clientId, $state);
 			_startWithoutSeed($client, $state, $title
-				? { title => $title, artist => $seed->{artist} }
-				: { artistOnly => $seed->{artist} });
+				? { title => $title, artist => $seed->{artist}, album => $seed->{album}, recordingMbid => $recordingMbid, artistMbid => $seed->{artistMbid} }
+				: { artistOnly => $seed->{artist}, artistMbid => $seed->{artistMbid} });
 		});
 	}
 
@@ -617,27 +669,27 @@ sub _startWithoutSeed {
 }
 
 # Artist with Include Seed: play one of the artist's own albums first.
-# Last.fm's top albums are tried in Variety order with the usual filters
-# and saved history (but not the artist cooldown). If none can be played,
-# the mix starts from a similar artist instead.
+# The active provider's top albums are tried in Variety order with the
+# usual filters and saved history (but not the artist cooldown). If none
+# can be played, the mix starts from a similar artist instead.
 sub _startFromArtistAlbum {
-	my ( $client, $state, $artist ) = @_;
+	my ( $client, $state, $artist, $artistMbid ) = @_;
 
 	my $clientId = $client->id;
-	my $apiKey   = $prefs->get('lastfm_api_key');
+	my $provider = _provider();
 
-	unless ( $apiKey ) {
+	unless ( _providerReady() ) {
 		$log->warn("Album Mix: No Last.fm API key, cannot find albums by '$artist'");
 		_showBriefly($client, cstring($client, 'PLUGIN_ALBUM_MIX_NO_API_KEY'));
 		return stopAlbumMix($client);
 	}
 
-	_getTopAlbums($client, $clientId, $artist, $apiKey, sub {
+	_getTopAlbums($client, $clientId, $artist, { provider => $provider, artistMbid => $artistMbid }, sub {
 		my $albums = shift;
 		return unless _isCurrent($clientId, $state);
 
 		my @candidates = grep {
-			!_releaseType($client, $_->{name}) && !_playedRecently($client, $artist, $_->{name})
+			!_albumReleaseType($client, $_) && !_playedRecently($client, $artist, $_->{name})
 		} @$albums;
 
 		_tryArtistStartAlbum($client, $state, $artist, _varietyOrder($client, \@candidates, sub { 1 }), 0);
@@ -677,26 +729,46 @@ sub _tryArtistStartAlbum {
 	});
 }
 
-# A track title from the album to use as the seed when the album itself
-# isn't played: from the library when it is a library album, otherwise
-# from Last.fm album.getInfo. Uses the same second-to-second-last rule as
-# other seed tracks. Calls $callback->($title) or $callback->(undef).
+# A track title (and optional recording MBID) from the album to use as the
+# seed when the album itself isn't played: from the library when it is a
+# library album, otherwise from the active similarity provider. Uses the
+# same second-to-second-last rule as other seed tracks.
+# Calls $callback->($title, $recordingMbid) or $callback->(undef).
 sub _albumSeedTrack {
 	my ( $client, $state, $seed, $callback ) = @_;
 
 	if ( $seed->{albumId} ) {
-		my $titles = eval {
+		my $rows = eval {
 			my $sth = Slim::Schema->dbh->prepare_cached(
-				"SELECT title FROM tracks WHERE album = ? ORDER BY disc, tracknum, title");
+				"SELECT title, musicbrainz_id FROM tracks WHERE album = ? ORDER BY disc, tracknum, title");
 			$sth->execute($seed->{albumId});
-			my $t = [ map { $_->[0] } @{ $sth->fetchall_arrayref } ];
+			my $t = $sth->fetchall_arrayref;
 			$sth->finish;
 			$t;
-		} || [];
-
-		if ( @$titles ) {
-			return $callback->( $titles->[ _seedIndex(0, $#$titles) ] );
+		};
+		if ( !$rows ) {
+			$rows = eval {
+				my $sth = Slim::Schema->dbh->prepare_cached(
+					"SELECT title FROM tracks WHERE album = ? ORDER BY disc, tracknum, title");
+				$sth->execute($seed->{albumId});
+				my $t = $sth->fetchall_arrayref;
+				$sth->finish;
+				$t;
+			} || [];
 		}
+
+		if ( @$rows ) {
+			my $pick = $rows->[ _seedIndex(0, $#$rows) ];
+			my $mbid = Plugins::AlbumMix::ListenBrainz->isValidMbid($pick->[1]) ? $pick->[1] : undef;
+			return $callback->( $pick->[0], $mbid );
+		}
+	}
+
+	if ( _provider() eq 'listenbrainz' ) {
+		return Plugins::AlbumMix::ListenBrainz->getAlbumTracks($seed->{artist} // '', $seed->{album} // '', sub {
+			my $titles = shift || [];
+			$callback->( @$titles ? $titles->[ _seedIndex(0, $#$titles) ] : undef );
+		});
 	}
 
 	_lastfm('album.getInfo', { artist => $seed->{artist} // '', album => $seed->{album} // '', autocorrect => 1 }, sub {
@@ -739,8 +811,9 @@ sub _continueMix {
 	my $current = _trackDetails($client, Slim::Player::Playlist::track($client, $start));
 
 	$state->{lastAlbumStartIndex} = $start;
-	$state->{seedArtist}    = $current->{artist};
-	$state->{seedAlbum}     = $current->{album};
+	$state->{seedArtist}     = $current->{artist};
+	$state->{seedArtistMbid} = $current->{artistMbid};
+	$state->{seedAlbum}      = $current->{album};
 	$state->{seedLoaded}    = 1;
 	$state->{seenFirstSong} = 1;
 	$state->{guardUntil}    = 0;   # nothing is loaded, so nothing to guard
@@ -864,7 +937,7 @@ sub _dstmStart {
 	my ( $client, $answer ) = @_;
 	my $clientId = $client->id;
 
-	unless ( $prefs->get('lastfm_api_key') ) {
+	unless ( _providerReady() ) {
 		$log->warn("Album Mix: No Last.fm API key configured, can't help Don't Stop The Music");
 		return $answer->([]);
 	}
@@ -881,9 +954,10 @@ sub _dstmStart {
 		unless $state && $state->{active} && $state->{dstm};
 
 	_dstmFinish($state, []);   # an earlier request still waiting
-	$state->{dstmAnswer} = $answer;
-	$state->{seedArtist} = $seed->{artist};
-	$state->{seedAlbum}  = $seed->{album};
+	$state->{dstmAnswer}     = $answer;
+	$state->{seedArtist}     = $seed->{artist};
+	$state->{seedArtistMbid} = $seed->{artistMbid};
+	$state->{seedAlbum}      = $seed->{album};
 
 	# What was just played isn't picked again straight away (usually the
 	# album Album Mix picked last time, which is in the history already)
@@ -910,7 +984,13 @@ sub _dstmStart {
 		_dstmFinish($state, []);
 	});
 
-	_findNextAlbum($client, $clientId, { title => $seed->{title}, artist => $seed->{artist} });
+	_findNextAlbum($client, $clientId, {
+		title         => $seed->{title},
+		artist        => $seed->{artist},
+		album         => $seed->{album},
+		recordingMbid => $seed->{recordingMbid},
+		artistMbid    => $seed->{artistMbid},
+	});
 }
 
 # Hand the album found (or nothing) to a waiting Don't Stop The Music request.
@@ -974,8 +1054,13 @@ sub _dstmSeed {
 
 	if ( $album && $last - $start + 1 >= DSTM_ALBUM_MIN_TRACKS ) {
 		my $t = $details->( _seedIndex($start, $last) );
-		return { title => $t->{title}, artist => $t->{artist}, album => $t->{album} }
-			if $t->{title} && $t->{artist};
+		return {
+			title         => $t->{title},
+			artist        => $t->{artist},
+			album         => $t->{album},
+			recordingMbid => $t->{mbid},
+			artistMbid    => $t->{artistMbid},
+		} if $t->{title} && $t->{artist};
 	}
 
 	my $from = $count - DSTM_SEED_TRACKS;
@@ -984,7 +1069,13 @@ sub _dstmSeed {
 	return unless @candidates;
 
 	my $t = $candidates[ int(rand(@candidates)) ];
-	return { title => $t->{title}, artist => $t->{artist}, album => $t->{album} };
+	return {
+		title         => $t->{title},
+		artist        => $t->{artist},
+		album         => $t->{album},
+		recordingMbid => $t->{mbid},
+		artistMbid    => $t->{artistMbid},
+	};
 }
 
 # ============================================================
@@ -1089,14 +1180,17 @@ sub onPlaylistReplaced {
 }
 
 # ============================================================
-# Similar album discovery via Last.fm
+# Similar album discovery via Last.fm or ListenBrainz
 #
-# Primary:  track.getSimilar on a random track (second to
+# Primary:  similar tracks on a random track (second to
 #           second-to-last) of the last queued album — finds
-#           sonically similar tracks, then resolves each one's
-#           album until one can actually be queued.
-# Fallback: artist.getSimilar → artist.getTopAlbums when track
+#           similar tracks, then resolves each one's album
+#           until one can actually be queued.
+# Fallback: similar artists → artist's top albums when track
 #           similarity returns nothing that can be queued.
+#
+# The server-wide Provider toggle strictly chooses which provider
+# is used, regardless of whether credentials exist for the other.
 #
 # A candidate album is skipped when it was already played this
 # session, its artist is on cooldown, it was already tried and
@@ -1106,9 +1200,9 @@ sub onPlaylistReplaced {
 # ============================================================
 
 # $seed (optional) gives the starting point instead of a track from the
-# queue: { title, artist } for a seed track, or { artistOnly } to go
-# straight to similar artists. Used when the mix starts without playing
-# its seed.
+# queue: { title, artist, recordingMbid, artistMbid } for a seed track,
+# or { artistOnly, artistMbid } to go straight to similar artists. Used
+# when the mix starts without playing its seed.
 sub _findNextAlbum {
 	my ( $client, $clientId, $seed ) = @_;
 
@@ -1119,8 +1213,8 @@ sub _findNextAlbum {
 	$state->{pendingSince}  = time();
 	$state->{lookupId}++;
 
-	my $apiKey = $prefs->get('lastfm_api_key');
-	unless ( $apiKey ) {
+	my $provider = _provider();
+	unless ( _providerReady() ) {
 		$log->warn("Album Mix: No Last.fm API key configured");
 		_showBriefly($client, cstring($client, 'PLUGIN_ALBUM_MIX_NO_API_KEY'));
 		$state->{pendingLookup} = 0;
@@ -1130,34 +1224,47 @@ sub _findNextAlbum {
 
 	if ( $seed && $seed->{artistOnly} ) {
 		$state->{lastSeed} = undef;
-		return _findNextAlbumByArtist($client, $clientId, $seed->{artistOnly}, $apiKey, $state->{lookupId});
+		return _findNextAlbumByArtist($client, $clientId, $seed->{artistOnly}, $provider, $state->{lookupId}, $seed->{artistMbid});
 	}
 
 	# --- The seed track: given, or a track from the last queued album ---
-	my ( $seedTrack, $seedArtist ) = $seed ? ( $seed->{title}, $seed->{artist} ) : _getSeedTrack($client, $clientId);
+	my ( $seedTrack, $seedArtist, $seedRecMbid, $seedArtistMbid, $seedAlbum ) = $seed
+		? ( $seed->{title}, $seed->{artist}, $seed->{recordingMbid}, $seed->{artistMbid}, $seed->{album} )
+		: _getSeedTrack($client, $clientId);
+
+	$seedAlbum ||= $state->{seedAlbum}
+		if $seedArtist && $state->{seedArtist} && _nameKey($seedArtist) eq _nameKey($state->{seedArtist});
+
+	$seedArtistMbid ||= $state->{seedArtistMbid}
+		if $seedArtist && $state->{seedArtist} && _nameKey($seedArtist) eq _nameKey($state->{seedArtist});
 
 	if ( $seedTrack && $seedArtist ) {
-		$log->info("Album Mix: Seed track '$seedTrack' by '$seedArtist'");
+		$log->info("Album Mix: Seed track '$seedTrack' by '$seedArtist' [$provider]");
 		$state->{lastSeed} = { title => $seedTrack, artist => $seedArtist };
 
 		my $lookupId = $state->{lookupId};
-		_getSimilarTracks($client, $clientId, $seedArtist, $seedTrack, $apiKey, sub {
+		_getSimilarTracks($client, $clientId, $seedArtist, $seedTrack, {
+			provider      => $provider,
+			album         => $seedAlbum,
+			recordingMbid => $seedRecMbid,
+			artistMbid    => $seedArtistMbid,
+		}, sub {
 			my $similarTracks = shift;
 
 			return unless _isCurrent($clientId, $state);
 
 			if ( $similarTracks && @$similarTracks ) {
 				# Try to pick an album from these similar tracks
-				_pickAlbumFromSimilarTracks($client, $clientId, $similarTracks, $apiKey, $lookupId);
+				_pickAlbumFromSimilarTracks($client, $clientId, $similarTracks, $provider, $lookupId);
 			} else {
 				$log->info("Album Mix: No similar tracks found, falling back to artist similarity");
-				_findNextAlbumByArtist($client, $clientId, $state->{seedArtist}, $apiKey, $lookupId);
+				_findNextAlbumByArtist($client, $clientId, $state->{seedArtist}, $provider, $lookupId, $state->{seedArtistMbid});
 			}
 		});
 	} else {
 		# Can't determine current track — fall back to artist similarity
 		$log->info("Album Mix: Could not extract seed track, falling back to artist similarity");
-		_findNextAlbumByArtist($client, $clientId, $state->{seedArtist}, $apiKey, $state->{lookupId});
+		_findNextAlbumByArtist($client, $clientId, $state->{seedArtist}, $provider, $state->{lookupId}, $state->{seedArtistMbid});
 	}
 }
 
@@ -1181,7 +1288,7 @@ sub _getSeedTrack {
 	return unless $track;
 
 	my $info = _trackDetails($client, $track);
-	return ( $info->{title}, $info->{artist} );
+	return ( $info->{title}, $info->{artist}, $info->{mbid}, $info->{artistMbid}, $info->{album} );
 }
 
 # Which track of an album (positions $first..$last) to use as the seed: a
@@ -1244,17 +1351,28 @@ sub _lastAlbumRange {
 sub _trackDetails {
 	my ( $client, $track ) = @_;
 
-	my %info = ( title => undef, artist => undef, album => undef );
+	my %info = ( title => undef, artist => undef, album => undef, mbid => undef, artistMbid => undef );
 	return \%info unless blessed($track);
 
 	$info{title} = $track->title;
 
+	if ( $track->can('musicbrainz_id') ) {
+		my $id = $track->musicbrainz_id;
+		$info{mbid} = $id if Plugins::AlbumMix::ListenBrainz->isValidMbid($id);
+	}
+
 	if ( $track->can('artistName') ) {
 		$info{artist} = $track->artistName;
 	}
-	if ( !$info{artist} && $track->can('artist') ) {
+	if ( $track->can('artist') ) {
 		my $a = $track->artist;
-		$info{artist} = $a->name if $a && blessed($a);
+		if ( $a && blessed($a) ) {
+			$info{artist} ||= $a->name if $a->can('name');
+			if ( $a->can('musicbrainz_id') ) {
+				my $aid = $a->musicbrainz_id;
+				$info{artistMbid} = $aid if Plugins::AlbumMix::ListenBrainz->isValidMbid($aid);
+			}
+		}
 	}
 
 	if ( $track->can('album') ) {
@@ -1286,13 +1404,19 @@ sub _trackDetails {
 }
 
 # ============================================================
-# Primary: track.getSimilar based discovery
+# Primary: similar-track based discovery
 # ============================================================
 
 sub _getSimilarTracks {
-	my ( $client, $clientId, $artist, $track, $apiKey, $callback ) = @_;
+	my ( $client, $clientId, $artist, $track, $opts, $callback ) = @_;
+	$opts ||= {};
+	my $provider = $opts->{provider} || _provider();
 
-	$log->debug("Album Mix: Fetching similar tracks for '$track' by '$artist'");
+	$log->debug("Album Mix: Fetching similar tracks for '$track' by '$artist' [$provider]");
+
+	if ( $provider eq 'listenbrainz' ) {
+		return Plugins::AlbumMix::ListenBrainz->getSimilarTracks($artist, $track, $opts, $callback);
+	}
 
 	_lastfm('track.getSimilar', {
 		artist      => $artist,
@@ -1323,23 +1447,24 @@ sub _getSimilarTracks {
 }
 
 # Walk the similar tracks and queue the first album that passes the
-# checks and can actually be found. track.getInfo is used to find which
-# album each candidate track belongs to.
+# checks and can actually be found. Last.fm uses track.getInfo to find
+# which album each candidate track belongs to; ListenBrainz usually
+# returns the canonical album directly with each similar recording.
 #
 # The order isn't strictly closest-first: the closest few (see Variety)
 # are shuffled, with closer matches more likely to come first, so the
 # same seed doesn't always lead to the same album.
 sub _pickAlbumFromSimilarTracks {
-	my ( $client, $clientId, $similarTracks, $apiKey, $lookupId ) = @_;
+	my ( $client, $clientId, $similarTracks, $provider, $lookupId ) = @_;
 
 	my $ordered = _varietyOrder($client, $similarTracks, sub { $_[0]->{match} });
 
-	_tryNextSimilarTrack($client, $clientId, $ordered, 0, $apiKey, $lookupId);
+	_tryNextSimilarTrack($client, $clientId, $ordered, 0, $provider, $lookupId);
 }
 
 # True if $lookupId (when given) is a lookup that timed out and has been
 # replaced by a newer one: its search should stop rather than keep asking
-# Last.fm for albums it may no longer queue
+# the provider for albums it may no longer queue
 sub _staleLookup {
 	my ( $state, $lookupId ) = @_;
 	return 0 unless defined $lookupId && $lookupId != $state->{lookupId};
@@ -1348,7 +1473,7 @@ sub _staleLookup {
 }
 
 sub _tryNextSimilarTrack {
-	my ( $client, $clientId, $tracks, $index, $apiKey, $lookupId ) = @_;
+	my ( $client, $clientId, $tracks, $index, $provider, $lookupId ) = @_;
 
 	my $state = $playerState{$clientId};
 	return unless $state && $state->{active};
@@ -1357,23 +1482,23 @@ sub _tryNextSimilarTrack {
 	if ( $index >= scalar @$tracks ) {
 		# Exhausted all similar tracks — fall back to artist similarity
 		$log->info("Album Mix: No suitable album from similar tracks, falling back to artist similarity");
-		_findNextAlbumByArtist($client, $clientId, $state->{seedArtist}, $apiKey, $lookupId);
+		_findNextAlbumByArtist($client, $clientId, $state->{seedArtist}, $provider, $lookupId, $state->{seedArtistMbid});
 		return;
 	}
 
 	my $track = $tracks->[$index];
-	my $next  = sub { _tryNextSimilarTrack($client, $clientId, $tracks, $index + 1, $apiKey, $lookupId) };
+	my $next  = sub { _tryNextSimilarTrack($client, $clientId, $tracks, $index + 1, $provider, $lookupId) };
 
 	$log->debug("Album Mix: Checking similar track '$track->{title}' by '$track->{artist}' (match: $track->{match})");
 
-	# Skip the Last.fm lookup entirely if the artist is on cooldown
+	# Skip any album lookup if the artist is on cooldown
 	if ( _isArtistOnCooldown($clientId, $track->{artist}) ) {
 		$log->debug("Album Mix: '$track->{artist}' on cooldown, skipping");
 		$next->();
 		return;
 	}
 
-	_getTrackAlbum($client, $clientId, $track->{artist}, $track->{title}, $apiKey, sub {
+	my $onAlbum = sub {
 		my $albumName = shift;
 
 		return unless _isCurrent($clientId, $state);
@@ -1392,17 +1517,29 @@ sub _tryNextSimilarTrack {
 		}
 
 		_queueCandidate($client, $clientId, $track->{artist}, $albumName, {
-			kind       => 'track',
-			track      => $track->{title},
+			kind        => 'track',
+			provider    => $provider,
+			track       => $track->{title},
 			trackArtist => $track->{artist},
-			match      => $track->{match},
-			seed       => $state->{lastSeed},
+			match       => $track->{match},
+			seed        => $state->{lastSeed},
 		}, $next);
-	});
+	};
 
-	# Ask Last.fm about the next few candidates already, so their answers
-	# are ready (cached) by the time they are needed
-	_prefetchTrackInfo($clientId, $tracks, $index + 1);
+	# ListenBrainz similar-recordings already carries the canonical release name
+	if ( defined $track->{album} && length $track->{album} ) {
+		$onAlbum->($track->{album});
+		return;
+	}
+
+	_getTrackAlbum($client, $clientId, $track->{artist}, $track->{title}, {
+		provider => $provider,
+		mbid     => $track->{mbid},
+	}, $onAlbum);
+
+	# For Last.fm, ask about the next few candidates ahead of time so their
+	# answers are cached by the time they are needed
+	_prefetchTrackInfo($clientId, $tracks, $index + 1) if $provider eq 'lastfm';
 }
 
 # No album could be found. If nothing of the mix has played yet (seed not
@@ -1506,12 +1643,15 @@ sub _whyLines {
 		push @lines, sprintf(cstring($client, 'PLUGIN_ALBUM_MIX_WHY_START_TRACK'), $why->{track} // '');
 	}
 
-	# (no similarity for another album by the same artist: Last.fm gave none)
+	# (no similarity for another album by the same artist: provider gave none)
 	my $sameArtist = $kind eq 'artist' && !( $why->{seedArtist} && _nameKey($why->{seedArtist}) ne _nameKey($why->{artist} // '') );
 	if ( ( $kind eq 'track' || ( $kind eq 'artist' && !$sameArtist ) ) && defined $why->{match} && $why->{match} =~ /^\s*\d*\.?\d+\s*$/ ) {
 		my $pct = int($why->{match} * 100 + 0.5);
 		$pct = 100 if $pct > 100;
-		push @lines, sprintf(cstring($client, 'PLUGIN_ALBUM_MIX_WHY_MATCH'), $pct);
+		my $matchKey = ($why->{provider} // '') eq 'listenbrainz'
+			? 'PLUGIN_ALBUM_MIX_WHY_MATCH_LISTENBRAINZ'
+			: 'PLUGIN_ALBUM_MIX_WHY_MATCH';
+		push @lines, sprintf(cstring($client, $matchKey), $pct);
 	}
 
 	if ( my $in = $why->{foundIn} ) {
@@ -1532,7 +1672,8 @@ sub _whyLines {
 sub _whyText {
 	my $why = shift || {};
 
-	my $match = defined $why->{match} ? sprintf(' (Last.fm match %.2f)', $why->{match}) : '';
+	my $provLabel = ($why->{provider} // '') eq 'listenbrainz' ? 'ListenBrainz' : 'Last.fm';
+	my $match = defined $why->{match} ? sprintf(" ($provLabel match %.2f)", $why->{match}) : '';
 
 	if ( ($why->{kind} // '') eq 'track' ) {
 		my $seed = $why->{seed};
@@ -1619,6 +1760,22 @@ sub _releaseType {
 	return;
 }
 
+# Check both the album title and (when provided, e.g. by ListenBrainz)
+# the official MusicBrainz release-group type.
+sub _albumReleaseType {
+	my ( $client, $album ) = @_;
+	return unless ref $album eq 'HASH';
+
+	if ( my $byTitle = _releaseType($client, $album->{name}) ) {
+		return $byTitle;
+	}
+	my $rt = lc($album->{releaseType} // '');
+	if ( $rt && _pref($client, 'filter_singles') && ($rt eq 'single' || $rt eq 'ep') ) {
+		return 'single/EP';
+	}
+	return;
+}
+
 # Minimum number of tracks for an album the mix picks, or 0 for no limit.
 # Part of the singles/EP filter, so it is off when that filter is off.
 sub _minTracks {
@@ -1684,8 +1841,10 @@ sub _queueCandidate {
 			$state->{seedLoaded} = 1;
 		}
 
-		$state->{seedArtist} = $artist;
-		$state->{seedAlbum}  = $album;
+		$state->{seedArtist}     = $artist;
+		$state->{seedArtistMbid} = ($why && Plugins::AlbumMix::ListenBrainz->isValidMbid($why->{artistMbid}))
+			? $why->{artistMbid} : undef;
+		$state->{seedAlbum}      = $album;
 
 		_addToHistory($clientId, $artist, $album);
 		_addArtistToHistory($clientId, $artist);
@@ -1719,9 +1878,15 @@ sub _queueCandidate {
 	});
 }
 
-# Resolve a track's album via Last.fm track.getInfo
+# Resolve a track's album via the active similarity provider
 sub _getTrackAlbum {
-	my ( $client, $clientId, $artist, $track, $apiKey, $callback ) = @_;
+	my ( $client, $clientId, $artist, $track, $opts, $callback ) = @_;
+	$opts ||= {};
+	my $provider = $opts->{provider} || _provider();
+
+	if ( $provider eq 'listenbrainz' ) {
+		return Plugins::AlbumMix::ListenBrainz->getTrackAlbum($artist, $track, $opts->{mbid}, $callback);
+	}
 
 	_lastfm('track.getInfo', _trackInfoParams($artist, $track), sub {
 		my $result = shift;
@@ -2157,19 +2322,22 @@ sub _loadLastfmCache {
 }
 
 # ============================================================
-# Fallback: artist.getSimilar → artist.getTopAlbums
+# Fallback: similar artists → artist's top albums
 # ============================================================
 
 sub _findNextAlbumByArtist {
-	my ( $client, $clientId, $seedArtist, $apiKey, $lookupId ) = @_;
+	my ( $client, $clientId, $seedArtist, $provider, $lookupId, $seedArtistMbid ) = @_;
 
 	my $state = $playerState{$clientId};
 	return unless $state && $state->{active};
 	return if _staleLookup($state, $lookupId);
 
-	$log->info("Album Mix: Artist fallback — finding artists similar to '$seedArtist'");
+	$log->info("Album Mix: Artist fallback — finding artists similar to '$seedArtist' [$provider]");
 
-	_getSimilarArtists($client, $clientId, $seedArtist, $apiKey, sub {
+	_getSimilarArtists($client, $clientId, $seedArtist, {
+		provider   => $provider,
+		artistMbid => $seedArtistMbid,
+	}, sub {
 		my $similarArtists = shift;
 
 		return unless _isCurrent($clientId, $state);
@@ -2190,15 +2358,21 @@ sub _findNextAlbumByArtist {
 		unshift @$similarArtists, {
 			name  => $seedArtist,
 			match => 1.0,
-			mbid  => '',
+			mbid  => $seedArtistMbid || '',
 		};
 
-		_tryNextArtist($client, $clientId, $similarArtists, 0, $apiKey, $lookupId);
+		_tryNextArtist($client, $clientId, $similarArtists, 0, $provider, $lookupId);
 	});
 }
 
 sub _getSimilarArtists {
-	my ( $client, $clientId, $artist, $apiKey, $callback ) = @_;
+	my ( $client, $clientId, $artist, $opts, $callback ) = @_;
+	$opts ||= {};
+	my $provider = $opts->{provider} || _provider();
+
+	if ( $provider eq 'listenbrainz' ) {
+		return Plugins::AlbumMix::ListenBrainz->getSimilarArtists($artist, $opts, $callback);
+	}
 
 	_lastfm('artist.getSimilar', { artist => $artist, limit => MAX_SIMILAR_ARTISTS }, sub {
 		my $result = shift;
@@ -2222,7 +2396,7 @@ sub _getSimilarArtists {
 }
 
 sub _tryNextArtist {
-	my ( $client, $clientId, $artists, $index, $apiKey, $lookupId ) = @_;
+	my ( $client, $clientId, $artists, $index, $provider, $lookupId ) = @_;
 
 	my $state = $playerState{$clientId};
 	return unless $state && $state->{active};
@@ -2241,11 +2415,14 @@ sub _tryNextArtist {
 	# Artist cooldown — skip entire artist if picked too recently
 	if ( _isArtistOnCooldown($clientId, $artist->{name}) ) {
 		$log->debug("Album Mix: '$artist->{name}' on cooldown, skipping (artist fallback)");
-		_tryNextArtist($client, $clientId, $artists, $index + 1, $apiKey, $lookupId);
+		_tryNextArtist($client, $clientId, $artists, $index + 1, $provider, $lookupId);
 		return;
 	}
 
-	_getTopAlbums($client, $clientId, $artist->{name}, $apiKey, sub {
+	_getTopAlbums($client, $clientId, $artist->{name}, {
+		provider   => $provider,
+		artistMbid => $artist->{mbid},
+	}, sub {
 		my $albums = shift;
 
 		return unless _isCurrent($clientId, $state);
@@ -2254,26 +2431,26 @@ sub _tryNextArtist {
 		# The artist's top albums minus any that fail the checks, in random
 		# order (see Variety) so it isn't always the most popular album
 		my @candidates = grep {
-			!_skipReason($clientId, $artist->{name}, $_->{name})
+			!_albumReleaseType($client, $_) && !_skipReason($clientId, $artist->{name}, $_->{name})
 		} @$albums;
 
 		my $ordered = _varietyOrder($client, \@candidates, sub { 1 });
 
-		_tryArtistAlbum($client, $clientId, $artists, $index, $ordered, 0, $apiKey, $lookupId);
+		_tryArtistAlbum($client, $clientId, $artists, $index, $ordered, 0, $provider, $lookupId);
 	});
 }
 
 # Try this artist's candidate albums in turn; when none can be queued,
 # move on to the next similar artist.
 sub _tryArtistAlbum {
-	my ( $client, $clientId, $artists, $artistIndex, $candidates, $albumIndex, $apiKey, $lookupId ) = @_;
+	my ( $client, $clientId, $artists, $artistIndex, $candidates, $albumIndex, $provider, $lookupId ) = @_;
 
 	my $state = $playerState{$clientId};
 	return unless $state && $state->{active};
 	return if _staleLookup($state, $lookupId);
 
 	if ( $albumIndex >= scalar @$candidates ) {
-		_tryNextArtist($client, $clientId, $artists, $artistIndex + 1, $apiKey, $lookupId);
+		_tryNextArtist($client, $clientId, $artists, $artistIndex + 1, $provider, $lookupId);
 		return;
 	}
 
@@ -2282,15 +2459,23 @@ sub _tryArtistAlbum {
 
 	_queueCandidate($client, $clientId, $artist, $album, {
 		kind       => 'artist',
+		provider   => $provider,
 		seedArtist => $artists->[0]->{name},
+		artistMbid => $artists->[$artistIndex]->{mbid},
 		match      => $artists->[$artistIndex]->{match},
 	}, sub {
-		_tryArtistAlbum($client, $clientId, $artists, $artistIndex, $candidates, $albumIndex + 1, $apiKey, $lookupId);
+		_tryArtistAlbum($client, $clientId, $artists, $artistIndex, $candidates, $albumIndex + 1, $provider, $lookupId);
 	});
 }
 
 sub _getTopAlbums {
-	my ( $client, $clientId, $artist, $apiKey, $callback ) = @_;
+	my ( $client, $clientId, $artist, $opts, $callback ) = @_;
+	$opts ||= {};
+	my $provider = $opts->{provider} || _provider();
+
+	if ( $provider eq 'listenbrainz' ) {
+		return Plugins::AlbumMix::ListenBrainz->getTopAlbums($artist, $opts, $callback);
+	}
 
 	_lastfm('artist.getTopAlbums', { artist => $artist, limit => MAX_TOP_ALBUMS }, sub {
 		my $result = shift;
