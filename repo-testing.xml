@@ -6,7 +6,7 @@
   <plugins>
     <plugin name="AlbumMix" version="2.2.1" minTarget="8.0" maxTarget="*">
       <title lang="EN">Album Mix</title>
-      <desc lang="EN">Creates continuous, discovery-driven playlists from any seed album using Last.fm track similarity. Plays albums from your local library or online services (TIDAL, Spotify).</desc>
+      <desc lang="EN">Creates continuous, discovery-driven playlists from any seed album using ListenBrainz or Last.fm similarity. Plays albums from your local library or online services (TIDAL; Spotify via Spotty/SpotOn is experimental).</desc>
       <category>playlists</category>
       <url>https://raw.githubusercontent.com/mattkoopmans/lms-albummix/main/releases/AlbumMix-2.2.1.zip</url>
       <sha>7a326959ffae87fcd36a637ad68e4e13b5472c6c</sha>
