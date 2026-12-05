@@ -138,6 +138,9 @@ Switch back to the normal URL (`.../main/repo.xml`, see **Installation**) to ret
 
 ## Changelog
 
+### 2.1.2
+- Fixed SpotOn albums not loading into the queue — SpotOn's search API returns `spotify:` URIs but its protocol handler uses `spoton://`, so albums found via SpotOn were silently ignored by LMS. The URI is now converted before queueing
+
 ### 2.1.1
 - Fixed SpotOn search errors being silently swallowed — failures are now logged at warn level so the actual error is visible
 - Online service detection is now logged at info level, showing which services (TIDAL, Spotty, SpotOn) were found
