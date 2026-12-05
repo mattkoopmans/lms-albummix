@@ -142,6 +142,9 @@ Switch back to the normal URL (`.../main/repo.xml`, see **Installation**) to ret
 
 ## Changelog
 
+### 2.2.1
+- Added **Settings** (`<optionsURL>`) and **More Info** (`<homepageURL>` to README) links to the plugin card in LMS **Manage Plugins**
+
 ### 2.2
 - Added a server-wide **Similarity Provider** toggle (**Settings → Advanced → Album Mix**) to choose between **ListenBrainz (free)** and **Last.fm (requires Last.fm Pro)**. Only the selected provider is used, regardless of whether credentials exist for the other
 - Added full **ListenBrainz** support (similar recordings, similar artists, top release groups, MusicBrainz album tracklists, local MusicBrainz ID reuse, rate-limited MusicBrainz search fallback, and persistent disk caching in `albummix-listenbrainz.json`)
