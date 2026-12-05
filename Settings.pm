@@ -25,7 +25,8 @@ sub page {
 # is deliberately not listed, so saving the form never touches it.
 sub prefs {
 	return ($prefs, qw(
-		lastfm_api_key max_history source lookahead artist_cooldown
+		provider listenbrainz_token lastfm_api_key
+		max_history source lookahead artist_cooldown
 		filter_compilations filter_live filter_singles min_tracks variety
 		repeat_days history_scope include_seed
 	));

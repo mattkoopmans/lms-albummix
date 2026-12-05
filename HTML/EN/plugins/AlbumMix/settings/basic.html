@@ -2,6 +2,17 @@
 
 	<div class="prefDesc">[% "PLUGIN_ALBUM_MIX_DESC" | string %]</div>
 
+	[% WRAPPER setting title="PLUGIN_ALBUM_MIX_PROVIDER" desc="PLUGIN_ALBUM_MIX_PROVIDER_DESC" %]
+		<select class="stdedit" name="pref_provider">
+			<option value="listenbrainz" [% IF prefs.provider != 'lastfm' %]selected[% END %]>[% "PLUGIN_ALBUM_MIX_PROVIDER_LISTENBRAINZ" | string %]</option>
+			<option value="lastfm" [% IF prefs.provider == 'lastfm' %]selected[% END %]>[% "PLUGIN_ALBUM_MIX_PROVIDER_LASTFM" | string %]</option>
+		</select>
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_ALBUM_MIX_LISTENBRAINZ_TOKEN" desc="PLUGIN_ALBUM_MIX_LISTENBRAINZ_TOKEN_DESC" %]
+		<input type="text" class="stdedit" name="pref_listenbrainz_token" value="[% prefs.listenbrainz_token %]" size="40" />
+	[% END %]
+
 	[% WRAPPER setting title="PLUGIN_ALBUM_MIX_LASTFM_API_KEY" desc="PLUGIN_ALBUM_MIX_LASTFM_API_KEY_DESC" %]
 		<input type="text" class="stdedit" name="pref_lastfm_api_key" value="[% prefs.lastfm_api_key %]" size="40" />
 	[% END %]
